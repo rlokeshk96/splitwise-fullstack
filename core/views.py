@@ -4,9 +4,8 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
-from rest_framework import status
 
-from .models import AppUser, Group, GroupMember, Expense, ExpenseSplit, Balance
+from .models import AppUser, Group, GroupMember, Expense, ExpenseSplit, Balance, Settlement
 from .engine.helpers import EqualSplit, ExactSplit, PercentSplit
 from .engine.enums import SplitType
 
@@ -28,22 +27,26 @@ def _update_canonical_balance(user_a_id, user_b_id, group_id, delta_amount):
 def users_view(request):
     if request.method == "GET":
         return Response(list(AppUser.objects.values("user_id", "name", "email")))
-    user = AppUser.objects.create(name=request.data["name"], email=request.data["email"])
+    user = AppUser.objects.create(name=request.data["name"].strip(), email=request.data["email"].strip())
     return Response({"user_id": user.user_id, "name": user.name, "email": user.email}, status=201)
 
 @api_view(["GET", "POST"])
 @transaction.atomic
 def groups_view(request):
     if request.method == "GET":
-        groups = Group.objects.all()
+        groups = Group.objects.all().order_by("-created_at")
         data = []
         for g in groups:
             members = list(GroupMember.objects.filter(group=g).values("user_id", "user__name"))
             data.append({"group_id": g.group_id, "group_name": g.group_name, "members": members})
         return Response(data)
 
-    group = Group.objects.create(group_name=request.data["group_name"])
-    for uid in request.data.get("member_ids", []):
+    member_ids = request.data.get("member_ids", [])
+    if not member_ids:
+        return Response({"error": "Select at least one member for the group"}, status=400)
+
+    group = Group.objects.create(group_name=request.data["group_name"].strip())
+    for uid in member_ids:
         GroupMember.objects.get_or_create(group=group, user_id=uid)
     return Response({"group_id": group.group_id, "group_name": group.group_name}, status=201)
 
@@ -76,6 +79,7 @@ def expenses_view(request):
                 "splittype": e.splittype,
                 "group_id": e.group_id,
                 "version": e.version,
+                "created_at": e.created_at,
                 "splits": splits,
             })
         return Response(result)
@@ -89,8 +93,9 @@ def expenses_view(request):
 
     if amount <= 0:
         return Response({"error": "Amount must be > 0"}, status=400)
+    if not split_details:
+        return Response({"error": "Select at least one participant to split with"}, status=400)
 
-    # Guard: ensure all participants belong to group if group_id is provided
     if group_id:
         member_ids = set(str(u) for u in GroupMember.objects.filter(group_id=group_id).values_list("user_id", flat=True))
         if not set(split_details.keys()).issubset(member_ids) or payer_id not in member_ids:
@@ -101,7 +106,7 @@ def expenses_view(request):
         return Response({"error": "Shares do not sum to expense amount"}, status=400)
 
     expense = Expense.objects.create(
-        description=data["description"],
+        description=data["description"].strip(),
         paid_by_id=payer_id,
         amount=Decimal(str(amount)),
         category=data.get("category", "food"),
@@ -116,26 +121,84 @@ def expenses_view(request):
 
     return Response({"expense_id": expense.expense_id}, status=201)
 
-@api_view(["DELETE"])
+@api_view(["PUT", "DELETE"])
 @transaction.atomic
-def delete_expense_view(request, expense_id):
+def expense_detail_view(request, expense_id):
     expense = Expense.objects.get(expense_id=expense_id)
     if expense.deleted_at is not None:
-        return Response({"error": "Already deleted"}, status=400)
+        return Response({"error": "Cannot modify a deleted expense"}, status=400)
 
-    # Reverse splits in Balance table
-    for split in expense.splits.all():
-        if str(split.user_id) != str(expense.paid_by_id):
-            _update_canonical_balance(expense.paid_by_id, split.user_id, expense.group_id, -float(split.amount_owed))
+    # Guard: Enforce non-payer edit/delete protection from helpers.py
+    actor_id = request.data.get("actor_id") or request.query_params.get("actor_id")
+    if actor_id and str(expense.paid_by_id) != str(actor_id):
+        return Response({"error": f"Only {expense.paid_by.name} (the payer) can modify this expense"}, status=403)
+
+    if request.method == "DELETE":
+        for split in expense.splits.all():
+            if str(split.user_id) != str(expense.paid_by_id):
+                _update_canonical_balance(expense.paid_by_id, split.user_id, expense.group_id, -float(split.amount_owed))
+        expense.splits.all().delete()
+        expense.deleted_at = timezone.now()
+        expense.version += 1
+        expense.save()
+        return Response({"status": "Deleted and reversed"})
+
+    # PUT: Atomic Update (reverse old splits -> validate & apply new splits -> increment version)
+    data = request.data
+    new_amount = float(data["amount"])
+    new_splittype = data["splittype"]
+    new_split_details = data["split_details"]
+    payer_id = str(expense.paid_by_id)
+
+    if new_amount <= 0 or not new_split_details:
+        return Response({"error": "Invalid amount or participants"}, status=400)
+
+    shares = STRATEGIES[new_splittype].splitamount(new_amount, new_split_details)
+    if round(sum(shares.values()), 2) != round(new_amount, 2):
+        return Response({"error": "Updated shares do not sum to expense amount"}, status=400)
+
+    # 1. Reverse old ledger impact
+    for old_split in expense.splits.all():
+        if str(old_split.user_id) != payer_id:
+            _update_canonical_balance(payer_id, old_split.user_id, expense.group_id, -float(old_split.amount_owed))
     expense.splits.all().delete()
-    expense.deleted_at = timezone.now()
+
+    # 2. Apply updated fields & new splits
+    expense.description = data.get("description", expense.description).strip()
+    expense.amount = Decimal(str(new_amount))
+    expense.category = data.get("category", expense.category)
+    expense.splittype = new_splittype
     expense.version += 1
     expense.save()
-    return Response({"status": "Deleted and reversed"})
 
-@api_view(["POST"])
+    for uid, share in shares.items():
+        ExpenseSplit.objects.create(expense=expense, user_id=uid, amount_owed=Decimal(str(share)))
+        if str(uid) != payer_id:
+            _update_canonical_balance(payer_id, uid, expense.group_id, share)
+
+    return Response({"status": "Expense updated", "version": expense.version})
+
+@api_view(["GET", "POST"])
 @transaction.atomic
 def settle_view(request):
+    if request.method == "GET":
+        group_id = request.query_params.get("group_id")
+        qs = Settlement.objects.all().order_by("-created_at")
+        if group_id:
+            qs = qs.filter(group_id=group_id)
+        return Response([
+            {
+                "settlement_id": s.settlement_id,
+                "paid_by": s.paid_by_id,
+                "paid_by_name": s.paid_by.name,
+                "paid_to": s.paid_to_id,
+                "paid_to_name": s.paid_to.name,
+                "amount": float(s.amount),
+                "created_at": s.created_at,
+            }
+            for s in qs
+        ])
+
     paid_by = str(request.data["paid_by"])
     paid_to = str(request.data["paid_to"])
     amount = float(request.data["amount"])
@@ -144,14 +207,19 @@ def settle_view(request):
     if amount <= 0:
         return Response({"error": "Settlement must be positive"}, status=400)
 
-    # Check current owed balance
     a, b, sign = (paid_to, paid_by, 1) if paid_to < paid_by else (paid_by, paid_to, -1)
     bal = Balance.objects.filter(user_a_id=a, user_b_id=b, group_id=group_id).first()
     owed = sign * float(bal.amount) if bal else 0.0
 
     if amount > owed + 1e-6:
-        return Response({"error": f"Overpayment: only {owed} is owed"}, status=400)
+        return Response({"error": f"Overpayment: only ₹{owed:.2f} is owed"}, status=400)
 
+    Settlement.objects.create(
+        paid_by_id=paid_by,
+        paid_to_id=paid_to,
+        amount=Decimal(str(amount)),
+        group_id=group_id,
+    )
     _update_canonical_balance(paid_by, paid_to, group_id, amount)
     return Response({"status": "Settled", "amount": amount}, status=201)
 
@@ -170,7 +238,6 @@ def balances_and_simplify_view(request):
         net[str(b.user_a_id)] = net.get(str(b.user_a_id), 0) + amt
         net[str(b.user_b_id)] = net.get(str(b.user_b_id), 0) - amt
 
-    # Your exact greedy min/max heap algorithm from orchestrator.py
     creditors, debtors, transactions = [], [], []
     for uid, amt in net.items():
         if amt > 1e-9:

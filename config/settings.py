@@ -54,7 +54,11 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOWED_ORIGINS = [
+    "https://splitwise-frontend-bay.vercel.app",
+    "http://localhost:5173",
+]
 
 ROOT_URLCONF = 'config.urls'
 

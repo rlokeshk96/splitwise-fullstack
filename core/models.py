@@ -47,3 +47,11 @@ class Balance(models.Model):
 
     class Meta:
         unique_together = ("user_a", "user_b", "group")
+
+class Settlement(models.Model):
+    settlement_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    paid_by = models.ForeignKey(AppUser, on_delete=models.CASCADE, related_name="settlements_paid")
+    paid_to = models.ForeignKey(AppUser, on_delete=models.CASCADE, related_name="settlements_received")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    group = models.ForeignKey(Group, on_delete=models.CASCADE, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
